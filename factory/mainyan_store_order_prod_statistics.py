@@ -7,7 +7,14 @@
   1. 大客户订购商品统计表 (OrderProductReport)
   2. 订货商品汇总看板 (ProductRequestSummaryBoard)
   3. 订货商品明细看板 (ProductRequestItemBoard)
-  4. 将下载数据填入格式模板，生成格式化汇总看板
+  4. 将下载数据填入格式模板，生成格式化统计表
+
+生成的格式化文件：
+  麦安研+焙满香门店订购商品统计表_格式化_全部_YYYY-MM-DD.xlsx
+      → 唯一使用含金额模板（麦安研+焙满香门店订购商品统计表_格式化模板.xlsx）的文件
+  麦安研+焙满香门店订购商品统计表_{面团|成品面包饼干|蛋糕|冻品慕斯|物料包材}_YYYY-MM-DD.xlsx
+      → 全部使用无金额模板（麦安研+焙满香门店订购商品统计表_无金额_格式化模板.xlsx）
+  其中「成品面包饼干」拆成两个 sheet：其余商品（sheet1）/ 指定商品（sheet2，见 SPLIT_SHEET_PRODUCTS）
 
 用法：
     python mainyan_store_order_prod_statistics.py                    # 导出后天的数据
@@ -59,7 +66,13 @@ ITEM_BOARD_URL = "https://css69.pospal.cn/ChainStoreSupplySeller/ProductRequestI
 ORDER_PRODUCT_REPORT_URL = "https://beta69.pospal.cn/EnterpriseReport/OrderProductReport"
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "麦安研+焙满香门店订购商品统计表"
+
+# 含金额汇总区的模板：只用于「格式化_全部」这一个文件
 TEMPLATE_FILE = Path(__file__).resolve().parent / "麦安研+焙满香门店订购商品统计表_格式化模板.xlsx"
+# 无金额汇总区的模板：除「全部」以外，所有分表都用它（比上面的模板少几行）
+TEMPLATE_NO_AMOUNT_FILE = (
+    Path(__file__).resolve().parent / "麦安研+焙满香门店订购商品统计表_无金额_格式化模板.xlsx"
+)
 
 STATUS_OPTIONS = [
     "待审核",
@@ -118,10 +131,30 @@ EXPORT_CATEGORY_MAP = {
                  "保洁用品", "配送费"],
 }
 
-SAMPLE_ROW_START = 8
-SAMPLE_ROW_COUNT = 2
-DATA_START_ROW = 8
-HEADER_ROW = 7
+# 「成品面包饼干」分表再按商品清单拆成两个 sheet：
+#   sheet1 = 其余商品，sheet2 = 下面这十种商品
+SPLIT_SHEET_EXPORT_NAME = "成品面包饼干"
+SPLIT_SHEET_REST_TITLE = "Sheet1"
+SPLIT_SHEET_TARGET_TITLE = "Sheet2"
+SPLIT_SHEET_PRODUCTS = [
+    "提子吐司",
+    "皇后吐司",
+    "北海道吐司",
+    "全麦吐司",
+    "泡芙(须自加工内陷)",
+    "酸奶餐包-T",
+    "肉松餐包-T",
+    "椰蓉红豆餐包-T",
+    "1.5cm薄切三文治咸方包片",
+    "藜麦核桃包",
+]
+
+HEADER_FIRST_COLUMN = "序号"
+HEADER_SECOND_COLUMN = "商品分类"
+
+# 模板版式（表头行 / 示例行 / 金额汇总区）不写死行号，由 detect_template_layout() 从模板本身识别：
+#   麦安研+焙满香门店订购商品统计表_格式化模板.xlsx       → 2-5行分类金额、6行合计下单金额、7行表头、8-9行示例
+#   麦安研+焙满香门店订购商品统计表_无金额_格式化模板.xlsx → 2行下单/配送日期、3行表头、4-5行示例
 TOTAL_ORDER_HEADER = "合计订货量"
 
 # 「合计订货量」之后仍属于商品/单位信息、不是门店的列。
@@ -354,10 +387,125 @@ def read_data_file(data_file: Path):
     return total_col_idx, store_columns, rows
 
 
-def merge_into_template(data_rows, total_col_idx, store_columns, template_file, output_file,
-                        category_sums=None, target_date=None):
-    wb = load_workbook(template_file)
-    ws = wb.active
+DATE_PATTERN = r"\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}"
+
+
+def normalize_product_name(name) -> str:
+    """商品名称归一化：统一中英文括号、去掉空白、统一大写，便于按清单匹配。"""
+    text = "" if name is None else str(name)
+    text = text.replace("（", "(").replace("）", ")").replace("　", " ")
+    return re.sub(r"\s+", "", text).upper()
+
+
+SPLIT_SHEET_PRODUCT_KEYS = {normalize_product_name(name) for name in SPLIT_SHEET_PRODUCTS}
+
+
+def is_split_sheet_product(name) -> bool:
+    """判断商品是否属于「成品面包饼干」分表中单独成表的那些商品。"""
+    return normalize_product_name(name) in SPLIT_SHEET_PRODUCT_KEYS
+
+
+def detect_template_layout(ws) -> dict:
+    """识别模板版式：表头行、数据起始行、示例行、金额汇总区。
+
+    「含金额」与「无金额」两种模板的行数不同，这里全部从模板内容识别，不再写死行号。
+    """
+    header_row = None
+    for r in range(1, ws.max_row + 1):
+        first = ws.cell(row=r, column=1).value
+        second = ws.cell(row=r, column=2).value
+        if (first is not None and str(first).strip() == HEADER_FIRST_COLUMN
+                and second is not None and str(second).strip() == HEADER_SECOND_COLUMN):
+            header_row = r
+            break
+    if header_row is None:
+        raise ValueError(
+            f"模板中找不到表头行（A列「{HEADER_FIRST_COLUMN}」+ B列「{HEADER_SECOND_COLUMN}」）"
+        )
+
+    # 示例数据行：表头下方 A 列为公式（=ROW()-N）的连续行
+    sample_start = header_row + 1
+    sample_count = 0
+    while sample_start + sample_count <= ws.max_row:
+        value = ws.cell(row=sample_start + sample_count, column=1).value
+        if isinstance(value, str) and value.startswith("="):
+            sample_count += 1
+        else:
+            break
+    if sample_count == 0:
+        sample_count = 1  # 至少留一行作为样式来源
+
+    # 金额汇总区：表头上方存在「合计…金额」行，则该模板含金额汇总
+    total_row = None
+    for r in range(2, header_row):
+        value = ws.cell(row=r, column=4).value
+        if value is not None and "合计" in str(value) and "金额" in str(value):
+            total_row = r
+            break
+
+    return {
+        "header_row": header_row,
+        "data_start_row": header_row + 1,
+        "sample_start": sample_start,
+        "sample_count": sample_count,
+        "total_row": total_row,
+        "has_amount_block": total_row is not None and total_row > 2,
+    }
+
+
+def snapshot_row_styles(ws, row: int) -> list[dict]:
+    """先把一行的样式存下来，删除示例行之后再套用到数据行。"""
+    snapshots = []
+    for cell in ws[row]:
+        snapshots.append({
+            "font": copy.copy(cell.font),
+            "fill": copy.copy(cell.fill),
+            "border": copy.copy(cell.border),
+            "alignment": copy.copy(cell.alignment),
+            "number_format": cell.number_format,
+        })
+    return snapshots
+
+
+def apply_style_snapshot(cell, snapshot: dict) -> None:
+    cell.font = copy.copy(snapshot["font"])
+    cell.fill = copy.copy(snapshot["fill"])
+    cell.border = copy.copy(snapshot["border"])
+    cell.alignment = copy.copy(snapshot["alignment"])
+    cell.number_format = snapshot["number_format"]
+
+
+def update_template_dates(ws, header_row: int, target_date: str | None) -> None:
+    """把模板里「下单：…」「配送：…」的日期改成目标日期。
+
+    不写死 A6/C6：含金额模板的日期在第 6 行、无金额模板在第 2 行，
+    所以按表头以上的单元格内容识别。下单日期 = 配送日期 - 2 天（与模板示例一致）。
+    """
+    if not target_date:
+        return
+    target_dt = datetime.strptime(target_date, "%Y.%m.%d")
+    order_date = (target_dt - timedelta(days=2)).strftime("%Y.%m.%d")
+
+    for r in range(1, header_row):
+        for c in range(1, ws.max_column + 1):
+            cell = ws.cell(row=r, column=c)
+            if not isinstance(cell.value, str) or not re.search(DATE_PATTERN, cell.value):
+                continue
+            if "下单" in cell.value:
+                new_date = order_date
+            elif "配送" in cell.value:
+                new_date = target_date
+            else:
+                continue
+            cell.value = re.sub(DATE_PATTERN, new_date, cell.value)
+
+
+def fill_template_sheet(ws, data_rows, total_col_idx, store_columns,
+                        category_sums=None, target_date=None) -> int:
+    """把数据行填进模板工作表（就地修改），返回最后一行数据行号。"""
+    layout = detect_template_layout(ws)
+    header_row = layout["header_row"]
+    data_start_row = layout["data_start_row"]
 
     store_count = len(store_columns)
     last_col = 6 + store_count
@@ -369,8 +517,9 @@ def merge_into_template(data_rows, total_col_idx, store_columns, template_file, 
         column_map.append((src_idx, 7 + offset))
 
     for offset, (_, name) in enumerate(store_columns):
-        ws.cell(row=HEADER_ROW, column=7 + offset).value = name
+        ws.cell(row=header_row, column=7 + offset).value = name
 
+    # 清空模板中超出实际门店数的多余列
     for col in range(last_col + 1, template_max_col + 1):
         for row in range(1, ws.max_row + 1):
             cell = ws.cell(row=row, column=col)
@@ -384,23 +533,34 @@ def merge_into_template(data_rows, total_col_idx, store_columns, template_file, 
             for new_col in range(template_max_col + 1, last_col + 1):
                 copy_cell_style(src, ws.cell(row=row, column=new_col))
 
-    if store_count:
-        first_store = get_column_letter(7)
-        last_store = get_column_letter(last_col)
-        for r in range(2, 7):
-            ws.cell(row=r, column=6).value = f"=SUM({first_store}{r}:{last_store}{r})"
-    else:
-        logger.warning("未识别到任何门店列，合计列将写成 0")
-        for r in range(2, 7):
-            ws.cell(row=r, column=6).value = 0
+    # 金额汇总区：只有含金额的模板才有（无金额模板整块跳过）
+    if layout["has_amount_block"]:
+        total_row = layout["total_row"]
+        if store_count:
+            first_store = get_column_letter(7)
+            last_store = get_column_letter(last_col)
+            for r in range(2, total_row + 1):
+                ws.cell(row=r, column=6).value = f"=SUM({first_store}{r}:{last_store}{r})"
+            for offset, (_, store_name) in enumerate(store_columns):
+                col_num = 7 + offset
+                for r in range(2, total_row):
+                    ws.cell(row=r, column=col_num).value = (
+                        (category_sums or {}).get((r, store_name), 0)
+                    )
+            for col_num in range(7, last_col + 1):
+                letter = get_column_letter(col_num)
+                ws[f"{letter}{total_row}"] = f"=SUM({letter}2:{letter}{total_row - 1})"
+        else:
+            logger.warning("未识别到任何门店列，合计列将写成 0")
+            for r in range(2, total_row + 1):
+                ws.cell(row=r, column=6).value = 0
 
-    sample_cells = list(ws.iter_rows(
-        min_row=SAMPLE_ROW_START,
-        max_row=SAMPLE_ROW_START
-    ))[0]
-    sample_row_height = ws.row_dimensions[SAMPLE_ROW_START].height
+    # 示例行样式快照（必须放在删除示例行之前）
+    sample_start = layout["sample_start"]
+    sample_styles = snapshot_row_styles(ws, sample_start)
+    sample_row_height = ws.row_dimensions[sample_start].height
 
-    # 创建分类优先级映射，按照ROW_CATEGORY_MAP中定义的顺序
+    # 分类优先级映射：按 ROW_CATEGORY_MAP 中定义的顺序排序
     category_priority = {}
     row_first_priority = {}
     priority = 0
@@ -415,19 +575,19 @@ def merge_into_template(data_rows, total_col_idx, store_columns, template_file, 
         if cat not in category_priority:
             category_priority[cat] = row_first_priority[rn]
 
-    # 对数据行按照分类在ROW_CATEGORY_MAP中的顺序进行排序
     def get_category_priority(row_data):
         category = str(row_data[1]).strip() if row_data[1] is not None else ""
         return category_priority.get(category, max_priority)
 
     sorted_data_rows = sorted(data_rows, key=get_category_priority)
 
-    ws.delete_rows(SAMPLE_ROW_START, SAMPLE_ROW_COUNT)
-    ws.insert_rows(DATA_START_ROW, len(sorted_data_rows))
+    ws.delete_rows(sample_start, layout["sample_count"])
+    if sorted_data_rows:
+        ws.insert_rows(data_start_row, len(sorted_data_rows))
 
     for i, row_data in enumerate(sorted_data_rows):
-        excel_row = DATA_START_ROW + i
-        ws.cell(row=excel_row, column=1).value = f"=ROW()-{HEADER_ROW}"
+        excel_row = data_start_row + i
+        ws.cell(row=excel_row, column=1).value = f"=ROW()-{header_row}"
 
         for src_idx, dst_col in column_map:
             value = row_data[src_idx] if src_idx < len(row_data) else None
@@ -443,37 +603,24 @@ def merge_into_template(data_rows, total_col_idx, store_columns, template_file, 
             ws.cell(row=excel_row, column=dst_col).value = value
 
         for col_idx in range(1, last_col + 1):
-            if col_idx <= len(sample_cells):
-                src = sample_cells[col_idx - 1]
-            else:
-                src = sample_cells[len(sample_cells) - 1]
-            copy_cell_style(src, ws.cell(row=excel_row, column=col_idx))
+            snapshot = (
+                sample_styles[col_idx - 1]
+                if col_idx <= len(sample_styles)
+                else sample_styles[-1]
+            )
+            apply_style_snapshot(ws.cell(row=excel_row, column=col_idx), snapshot)
 
         if sample_row_height is not None:
             ws.row_dimensions[excel_row].height = sample_row_height
-
-    last_data_row = DATA_START_ROW + len(data_rows) - 1
-
-    for offset, (_, store_name) in enumerate(store_columns):
-        col_num = 7 + offset
-        for r in range(2, 6):
-            if category_sums:
-                ws.cell(row=r, column=col_num).value = category_sums.get((r, store_name), 0)
-            else:
-                ws.cell(row=r, column=col_num).value = 0
-
-    for col_num in range(7, last_col + 1):
-        letter = get_column_letter(col_num)
-        ws[f"{letter}6"] = f"=SUM({letter}2:{letter}5)"
 
     g_width = ws.column_dimensions["G"].width
     if g_width:
         for col_num in range(8, last_col + 1):
             ws.column_dimensions[get_column_letter(col_num)].width = g_width
 
-    # 保存前：将表头行 G7 起的单元格值替换为简短名称
+    # 表头门店列替换为简短名称
     for col in range(7, last_col + 1):
-        cell = ws.cell(row=HEADER_ROW, column=col)
+        cell = ws.cell(row=header_row, column=col)
         if cell.value:
             name = str(cell.value).strip()
             if name in STORE_TITLE_MAP:
@@ -483,71 +630,46 @@ def merge_into_template(data_rows, total_col_idx, store_columns, template_file, 
                 if m:
                     cell.value = m.group(1)
 
-    # 保存前：更新 A6 和 C6 中的日期
-    if target_date:
-        target_dt = datetime.strptime(target_date, "%Y.%m.%d")
-        prev_day = (target_dt - timedelta(days=2)).strftime("%Y.%m.%d")
-        for cell_ref, new_date in [("A6", prev_day), ("C6", target_date)]:
-            cell = ws[cell_ref]
-            if cell.value:
-                cell.value = re.sub(r'\d{4}[.\-/]\d{1,2}[.\-/]\d{1,2}', new_date, str(cell.value))
+    update_template_dates(ws, header_row, target_date)
 
+    return data_start_row + len(sorted_data_rows) - 1
+
+
+def merge_into_template(data_rows, total_col_idx, store_columns, template_file, output_file,
+                        category_sums=None, target_date=None):
+    """单 sheet 输出：套用模板填数后保存。"""
+    wb = load_workbook(template_file)
+    ws = wb.active
+    last_data_row = fill_template_sheet(
+        ws, data_rows, total_col_idx, store_columns, category_sums, target_date
+    )
     wb.save(output_file)
     return last_data_row
 
 
-def merge_board(data_file: Path, detail_file: Path, template_file: Path, output_file: Path,
-                target_date=None):
-    logger.info(f"数据源: {data_file}")
-    logger.info(f"明细  : {detail_file}")
-    logger.info(f"模板  : {template_file}")
-    logger.info(f"输出  : {output_file}")
+def merge_into_template_multi_sheet(sheet_specs, total_col_idx, store_columns, template_file,
+                                    output_file, category_sums=None, target_date=None):
+    """多 sheet 输出：一个文件里放多个 sheet，每个 sheet 都套用同一模板版式。
 
-    if not data_file.exists():
-        raise FileNotFoundError(f"数据源文件不存在: {data_file}")
-    if not template_file.exists():
-        raise FileNotFoundError(f"模板文件不存在: {template_file}")
+    sheet_specs: [(sheet 名称, 数据行列表), ...]，第一个 sheet 复用模板原有工作表。
+    """
+    wb = load_workbook(template_file)
+    template_ws = wb.active
 
-    logger.info("读取数据源...")
-    total_col_idx, store_columns, data_rows = read_data_file(data_file)
-    logger.info(f"  共 {len(data_rows)} 行数据")
-    logger.info(f"  合计订货量列: {get_column_letter(total_col_idx + 1)} (索引 {total_col_idx})")
-    logger.info(f"  门店列 ({len(store_columns)}): {', '.join(name for _, name in store_columns)}")
+    # 先复制出全部 sheet（复制的是还没填数据的模板），再逐个填数，避免数据串到另一个 sheet
+    sheets = []
+    for idx, (title, rows) in enumerate(sheet_specs):
+        ws = template_ws if idx == 0 else wb.copy_worksheet(template_ws)
+        ws.title = title
+        sheets.append((ws, rows))
 
-    # 列识别自检：各门店数量之和应等于「合计订货量」。若网站再次改版导致列错位，这里会报警。
-    mismatch = 0
-    for row_data in data_rows:
-        try:
-            total = float(row_data[total_col_idx] or 0)
-            store_sum = sum(float(row_data[i] or 0) for i, _ in store_columns)
-        except (TypeError, ValueError):
-            mismatch += 1
-            continue
-        if abs(total - store_sum) > 1e-6:
-            mismatch += 1
-    if mismatch:
-        logger.warning(
-            f"  ⚠ 有 {mismatch}/{len(data_rows)} 行「门店合计」≠「合计订货量」，"
-            f"网站列可能又变了，请核对原始下载文件: {data_file}"
-        )
-
-    category_sums = {}
-    if detail_file.exists():
-        store_names = {name for _, name in store_columns}
-        logger.info("读取明细数据，计算分类汇总金额...")
-        category_sums = compute_category_sums(detail_file, store_names)
-        for (r, store), val in sorted(category_sums.items()):
-            logger.info(f"  Row {r} / {store}: {val}")
-    else:
-        logger.info(f"  明细文件不存在，汇总区将填入 0: {detail_file}")
-
-    logger.info("填入模板...")
-    last_row = merge_into_template(data_rows, total_col_idx, store_columns, template_file, output_file,
-                                   category_sums, target_date=target_date)
-    last_letter = get_column_letter(6 + len(store_columns))
-    logger.info(f"  数据区: A{DATA_START_ROW}:{last_letter}{last_row}")
-    logger.info(f"已生成: {output_file}")
-    return output_file
+    last_rows = []
+    for ws, rows in sheets:
+        last_rows.append(fill_template_sheet(
+            ws, rows, total_col_idx, store_columns, category_sums, target_date
+        ))
+    wb.save(output_file)
+    return last_rows
 
 
 # ─── 浏览器自动化函数 ────────────────────────────────────────────────────────
@@ -895,6 +1017,194 @@ def export_and_save(page, target_date: str, file_prefix: str, *, confirm_after_e
     return dest
 
 
+def build_formatted_outputs(report_path: Path, summary_path: Path, item_path: Path,
+                            target_date: str):
+    """读取下载的报表，生成「全部」及按分类拆分的格式化统计表。
+
+    - 「格式化_全部」用含金额模板（麦安研+焙满香门店订购商品统计表_格式化模板.xlsx）
+    - 其余分表都用无金额模板（麦安研+焙满香门店订购商品统计表_无金额_格式化模板.xlsx）
+    - 「成品面包饼干」拆成两个 sheet：sheet1 其余商品 / sheet2 指定商品
+    """
+    date_str = target_date.replace(".", "-")
+    (OUTPUT_DIR / date_str).mkdir(parents=True, exist_ok=True)
+
+    logger.info("读取大客户订购商品统计表（焙满香门店数据）...")
+    report_stores, report_rows = read_report_data(report_path)
+
+    logger.info("读取汇总数据源...")
+    total_col_idx, store_columns, data_rows = read_data_file(summary_path)
+    store_names = {name for _, name in store_columns}
+    logger.info(f"  共 {len(data_rows)} 行，{len(store_columns)} 个门店")
+
+    # 为焙满香门店分配新列索引，追加到 store_columns
+    max_idx = max(max((idx for idx, _ in store_columns), default=0), total_col_idx)
+    new_store_indices = {}
+    for rpt_store in report_stores:
+        if rpt_store not in store_names:
+            max_idx += 1
+            store_columns.append((max_idx, rpt_store))
+            store_names.add(rpt_store)
+            new_store_indices[rpt_store] = max_idx
+    logger.info(f"  追加焙满香门店: {list(new_store_indices.keys())}")
+
+    # 扩展现有数据行，为新门店列填 None
+    required_len = max_idx + 1
+    for i, row in enumerate(data_rows):
+        if len(row) < required_len:
+            data_rows[i] = list(row) + [None] * (required_len - len(row))
+
+    # 建立(条码,单位)到行索引的映射，用于合并同商品
+    key_to_row_idx = {}
+    for i, row in enumerate(data_rows):
+        barcode = str(row[2]).strip() if row[2] is not None else ""
+        unit = str(row[5]).strip() if row[5] is not None else ""
+        if barcode:
+            key_to_row_idx[(barcode, unit)] = i
+
+    # 将大客户数据合并到 data_rows（同条码+单位商品合并到已有行，否则新增行）
+    merged_count = 0
+    new_count = 0
+    for rpt_row in report_rows:
+        if not any(rpt_row["quantities"].values()):
+            continue
+        rpt_barcode = str(rpt_row["barcode"]).strip() if rpt_row["barcode"] else ""
+        rpt_unit = str(rpt_row["unit"]).strip() if rpt_row["unit"] else ""
+        rpt_key = (rpt_barcode, rpt_unit)
+        existing_idx = key_to_row_idx.get(rpt_key) if rpt_barcode else None
+
+        if existing_idx is not None:
+            # 同名商品：在已有行的焙满香门店列填入数量
+            existing = data_rows[existing_idx]
+            for sname, col_idx in new_store_indices.items():
+                qty = rpt_row["quantities"].get(sname, 0)
+                existing[col_idx] = qty if qty else None
+            # 更新合计订货量：加上焙满香的数量
+            rpt_total = sum(rpt_row["quantities"].values())
+            old_total = existing[total_col_idx] or 0
+            try:
+                old_total = float(old_total)
+            except (ValueError, TypeError):
+                old_total = 0
+            existing[total_col_idx] = old_total + rpt_total
+            merged_count += 1
+        else:
+            # 新商品：创建新行追加
+            new_row = [None] * required_len
+            new_row[1] = rpt_row["category"]
+            new_row[2] = rpt_row["barcode"]
+            new_row[3] = rpt_row["name"]
+            new_row[4] = rpt_row["spec"]
+            new_row[5] = rpt_row["unit"]
+            total_qty = sum(rpt_row["quantities"].values())
+            new_row[total_col_idx] = total_qty if total_qty else 0
+            for sname, col_idx in new_store_indices.items():
+                qty = rpt_row["quantities"].get(sname, 0)
+                new_row[col_idx] = qty if qty else None
+            data_rows.append(new_row)
+            if rpt_barcode:
+                key_to_row_idx[rpt_key] = len(data_rows) - 1
+            new_count += 1
+
+    logger.info(f"  焙满香数据: {merged_count} 行合并到已有商品, {new_count} 行为新增商品")
+    logger.info(f"  合并后共 {len(data_rows)} 行，{len(store_columns)} 个门店")
+
+    detail_sums = {}
+    if item_path.exists():
+        logger.info("读取明细数据，按分类汇总金额...")
+        detail_sums = compute_detail_sums_by_category(item_path, store_names)
+
+    all_category_sums = aggregate_to_row_sums(detail_sums, None)
+
+    # 将大客户报表的金额累加到 rows 2-5 的分类汇总中（只有「全部」用得到）
+    cat_to_row = {}
+    for _rn, _cats in ROW_CATEGORY_MAP.items():
+        for _c in _cats:
+            cat_to_row[_c] = _rn
+    for _c, _rn in REPORT_CATEGORY_TO_ROW.items():
+        if _c not in cat_to_row:
+            cat_to_row[_c] = _rn
+    report_amt_total = 0
+    for rpt_row in report_rows:
+        cat = str(rpt_row["category"]).strip() if rpt_row["category"] else ""
+        rn = cat_to_row.get(cat)
+        if rn is None:
+            continue
+        for sname, amt in rpt_row.get("amounts", {}).items():
+            if amt:
+                key = (rn, sname)
+                all_category_sums[key] = all_category_sums.get(key, 0) + amt
+                report_amt_total += amt
+    if report_amt_total:
+        logger.info(f"  大客户报表金额汇总: {report_amt_total:.2f}")
+
+    # ── 全部：仍然使用含金额的原模板 ──
+    all_output = OUTPUT_DIR / date_str / f"麦安研+焙满香门店订购商品统计表_格式化_全部_{date_str}.xlsx"
+    merge_into_template(
+        data_rows, total_col_idx, store_columns,
+        TEMPLATE_FILE, all_output, all_category_sums,
+        target_date=target_date,
+    )
+    logger.info(f"  [全部] {len(data_rows)} 行 → {all_output}")
+
+    # ── 各分类分表：统一使用无金额模板 ──
+    for export_name, export_cats in EXPORT_CATEGORY_MAP.items():
+        export_cat_set = set(export_cats)
+        filtered_rows = [
+            row for row in data_rows
+            if row[1] is not None and str(row[1]).strip() in export_cat_set
+        ]
+        logger.info(f"  [{export_name}] 匹配 {len(filtered_rows)} 行")
+        if not filtered_rows:
+            logger.info(f"  [{export_name}] 无数据，跳过")
+            continue
+
+        output_file = OUTPUT_DIR / date_str / f"麦安研+焙满香门店订购商品统计表_{export_name}_{date_str}.xlsx"
+
+        if export_name == SPLIT_SHEET_EXPORT_NAME:
+            # 指定商品单独放 sheet2，其余放 sheet1
+            target_rows = [row for row in filtered_rows if is_split_sheet_product(row[3])]
+            rest_rows = [row for row in filtered_rows if not is_split_sheet_product(row[3])]
+            present = {normalize_product_name(row[3]) for row in target_rows}
+            missing = [name for name in SPLIT_SHEET_PRODUCTS
+                       if normalize_product_name(name) not in present]
+            if missing:
+                logger.warning(f"  [{export_name}] 以下指定商品本期未出现: {', '.join(missing)}")
+            logger.info(
+                f"  [{export_name}] 拆分：{SPLIT_SHEET_REST_TITLE} {len(rest_rows)} 行 / "
+                f"{SPLIT_SHEET_TARGET_TITLE} {len(target_rows)} 行"
+            )
+            merge_into_template_multi_sheet(
+                [
+                    (SPLIT_SHEET_REST_TITLE, rest_rows),
+                    (SPLIT_SHEET_TARGET_TITLE, target_rows),
+                ],
+                total_col_idx, store_columns,
+                TEMPLATE_NO_AMOUNT_FILE, output_file, all_category_sums,
+                target_date=target_date,
+            )
+        else:
+            merge_into_template(
+                filtered_rows, total_col_idx, store_columns,
+                TEMPLATE_NO_AMOUNT_FILE, output_file, all_category_sums,
+                target_date=target_date,
+            )
+
+        if export_name == "面团":
+            wb_tmp = load_workbook(output_file)
+            ws_tmp = wb_tmp.active
+            layout_tmp = detect_template_layout(ws_tmp)
+            for r in range(layout_tmp["data_start_row"], ws_tmp.max_row + 1):
+                cell = ws_tmp.cell(row=r, column=3)
+                if cell.value is not None:
+                    font = copy.copy(cell.font)
+                    font.size = 12
+                    cell.font = font
+            wb_tmp.save(output_file)
+            wb_tmp.close()
+
+        logger.info(f"  [{export_name}] → {output_file}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Pospal 麦安研+焙满香门店订购商品统计表自动导出")
     parser.add_argument("--date", type=str, help="指定日期，格式 YYYY.MM.DD，如 2026.05.30")
@@ -975,157 +1285,10 @@ def main():
 
             # ── 任务 4：格式化输出（按分类分表）──
             logger.info(f"{'─' * 55}")
-            logger.info(f"  任务 4/4：生成格式化汇总看板（{len(EXPORT_CATEGORY_MAP)} 个分表）")
+            logger.info(f"  任务 4/4：生成格式化统计表（全部 + {len(EXPORT_CATEGORY_MAP)} 个分表）")
             logger.info(f"{'─' * 55}\n")
 
-            date_str = target_date.replace(".", "-")
-
-            logger.info("读取大客户订购商品统计表（焙满香门店数据）...")
-            report_stores, report_rows = read_report_data(report_path)
-
-            logger.info("读取汇总数据源...")
-            total_col_idx, store_columns, data_rows = read_data_file(summary_path)
-            store_names = {name for _, name in store_columns}
-            logger.info(f"  共 {len(data_rows)} 行，{len(store_columns)} 个门店")
-
-            # 为焙满香门店分配新列索引，追加到 store_columns
-            max_idx = max(max((idx for idx, _ in store_columns), default=0), total_col_idx)
-            new_store_indices = {}
-            for rpt_store in report_stores:
-                if rpt_store not in store_names:
-                    max_idx += 1
-                    store_columns.append((max_idx, rpt_store))
-                    store_names.add(rpt_store)
-                    new_store_indices[rpt_store] = max_idx
-            logger.info(f"  追加焙满香门店: {list(new_store_indices.keys())}")
-
-            # 扩展现有数据行，为新门店列填 None
-            required_len = max_idx + 1
-            for i, row in enumerate(data_rows):
-                if len(row) < required_len:
-                    data_rows[i] = list(row) + [None] * (required_len - len(row))
-
-            # 建立(条码,单位)到行索引的映射，用于合并同商品
-            key_to_row_idx = {}
-            for i, row in enumerate(data_rows):
-                barcode = str(row[2]).strip() if row[2] is not None else ""
-                unit = str(row[5]).strip() if row[5] is not None else ""
-                if barcode:
-                    key_to_row_idx[(barcode, unit)] = i
-
-            # 将大客户数据合并到 data_rows（同条码+单位商品合并到已有行，否则新增行）
-            merged_count = 0
-            new_count = 0
-            for rpt_row in report_rows:
-                if not any(rpt_row["quantities"].values()):
-                    continue
-                rpt_barcode = str(rpt_row["barcode"]).strip() if rpt_row["barcode"] else ""
-                rpt_unit = str(rpt_row["unit"]).strip() if rpt_row["unit"] else ""
-                rpt_key = (rpt_barcode, rpt_unit)
-                existing_idx = key_to_row_idx.get(rpt_key) if rpt_barcode else None
-
-                if existing_idx is not None:
-                    # 同名商品：在已有行的焙满香门店列填入数量
-                    existing = data_rows[existing_idx]
-                    for sname, col_idx in new_store_indices.items():
-                        qty = rpt_row["quantities"].get(sname, 0)
-                        existing[col_idx] = qty if qty else None
-                    # 更新合计订货量：加上焙满香的数量
-                    rpt_total = sum(rpt_row["quantities"].values())
-                    old_total = existing[total_col_idx] or 0
-                    try:
-                        old_total = float(old_total)
-                    except (ValueError, TypeError):
-                        old_total = 0
-                    existing[total_col_idx] = old_total + rpt_total
-                    merged_count += 1
-                else:
-                    # 新商品：创建新行追加
-                    new_row = [None] * required_len
-                    new_row[1] = rpt_row["category"]
-                    new_row[2] = rpt_row["barcode"]
-                    new_row[3] = rpt_row["name"]
-                    new_row[4] = rpt_row["spec"]
-                    new_row[5] = rpt_row["unit"]
-                    total_qty = sum(rpt_row["quantities"].values())
-                    new_row[total_col_idx] = total_qty if total_qty else 0
-                    for sname, col_idx in new_store_indices.items():
-                        qty = rpt_row["quantities"].get(sname, 0)
-                        new_row[col_idx] = qty if qty else None
-                    data_rows.append(new_row)
-                    if rpt_barcode:
-                        key_to_row_idx[rpt_key] = len(data_rows) - 1
-                    new_count += 1
-
-            logger.info(f"  焙满香数据: {merged_count} 行合并到已有商品, {new_count} 行为新增商品")
-            logger.info(f"  合并后共 {len(data_rows)} 行，{len(store_columns)} 个门店")
-
-            detail_sums = {}
-            if item_path.exists():
-                logger.info("读取明细数据，按分类汇总金额...")
-                detail_sums = compute_detail_sums_by_category(item_path, store_names)
-
-            all_category_sums = aggregate_to_row_sums(detail_sums, None)
-
-            # 将大客户报表的金额累加到 rows 2-5 的分类汇总中
-            cat_to_row = {}
-            for _rn, _cats in ROW_CATEGORY_MAP.items():
-                for _c in _cats:
-                    cat_to_row[_c] = _rn
-            for _c, _rn in REPORT_CATEGORY_TO_ROW.items():
-                if _c not in cat_to_row:
-                    cat_to_row[_c] = _rn
-            report_amt_total = 0
-            for rpt_row in report_rows:
-                cat = str(rpt_row["category"]).strip() if rpt_row["category"] else ""
-                rn = cat_to_row.get(cat)
-                if rn is None:
-                    continue
-                for sname, amt in rpt_row.get("amounts", {}).items():
-                    if amt:
-                        key = (rn, sname)
-                        all_category_sums[key] = all_category_sums.get(key, 0) + amt
-                        report_amt_total += amt
-            if report_amt_total:
-                logger.info(f"  大客户报表金额汇总: {report_amt_total:.2f}")
-
-            all_output = OUTPUT_DIR / date_str / f"麦安研+焙满香门店订购商品统计表_格式化_全部_{date_str}.xlsx"
-            merge_into_template(
-                data_rows, total_col_idx, store_columns,
-                TEMPLATE_FILE, all_output, all_category_sums,
-                target_date=target_date,
-            )
-            logger.info(f"  [全部] {len(data_rows)} 行 → {all_output}")
-
-            for export_name, export_cats in EXPORT_CATEGORY_MAP.items():
-                export_cat_set = set(export_cats)
-                filtered_rows = [
-                    row for row in data_rows
-                    if row[1] is not None and str(row[1]).strip() in export_cat_set
-                ]
-                logger.info(f"  [{export_name}] 匹配 {len(filtered_rows)} 行")
-                if not filtered_rows:
-                    logger.info(f"  [{export_name}] 无数据，跳过")
-                    continue
-
-                output_file = OUTPUT_DIR / date_str / f"麦安研+焙满香门店订购商品统计表_{export_name}_{date_str}.xlsx"
-                merge_into_template(
-                    filtered_rows, total_col_idx, store_columns,
-                    TEMPLATE_FILE, output_file, all_category_sums,
-                    target_date=target_date,
-                )
-
-                if export_name == "面团":
-                    wb_tmp = load_workbook(output_file)
-                    ws_tmp = wb_tmp.active
-                    for r in range(DATA_START_ROW, ws_tmp.max_row + 1):
-                        cell = ws_tmp.cell(row=r, column=3)
-                        if cell.value is not None:
-                            cell.font = cell.font.copy(size=12)
-                    wb_tmp.save(output_file)
-                    wb_tmp.close()
-
-                logger.info(f"  [{export_name}] → {output_file}")
+            build_formatted_outputs(report_path, summary_path, item_path, target_date)
 
             logger.info(f"{'=' * 55}")
             logger.info(f"  ✅ 全部完成！")
