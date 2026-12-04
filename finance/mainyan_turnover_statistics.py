@@ -103,7 +103,7 @@ MEITUAN_STORE_CONFIG = [
     },
 ]
 
-ELEME_STORE_CONFIG = {"宝泰店"}
+ELEME_STORE_CONFIG = {"宝泰店", "龙江店", "杏坛店"}
 
 ZHAOHANG_STORE_CONFIG = [
     {
